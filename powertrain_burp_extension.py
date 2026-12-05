@@ -7,19 +7,22 @@ Integrates Oxytis Powertrain vulnerability intelligence into Burp Suite:
 CVE lookup and AI-assisted assessment of Scanner findings without a CVE.
 """
 
-from burp import IBurpExtender, ITab, IHttpListener, IContextMenuFactory
-from javax.swing import (JPanel, JLabel, JTextField, JButton, JTextArea, 
+from burp import IBurpExtender, ITab, IContextMenuFactory, IExtensionStateListener
+from javax.swing import (JPanel, JLabel, JTextField, JButton, JTextArea,
                         JScrollPane, BoxLayout, JMenuItem, JOptionPane,
-                        BorderFactory, SwingConstants, JComboBox, JCheckBox)
-from javax.swing.event import DocumentListener
+                        BorderFactory, SwingConstants, JComboBox, JCheckBox,
+                        SwingUtilities)
 from java.awt import BorderLayout, FlowLayout, Dimension, Color, Font
-from java.awt.event import ActionListener
+from java.awt.event import ActionListener, FocusAdapter
 from javax.swing.border import EmptyBorder
-from java.util import Date
+from java.util import Date, Arrays
+from java.util.concurrent import Executors, ThreadFactory, RejectedExecutionException
+from java.lang import Thread, String
+from java.net import URL
+import jarray
 import json
-import urllib2
-import threading
 import re
+import traceback
 
 # Burp Scanner issue name -> CWE (first substring match wins; None -> let the model infer)
 _ISSUE_CWE = [
@@ -72,33 +75,149 @@ _SENSITIVE_KV = re.compile(r'(?i)(["\']?\b(?:' + _SENSITIVE_KEY_NAMES + r')\b["\
 _PRIOR_ASSESSMENT = re.compile(r"(?im)^(CVSS v4\.0:|OWASP Category:|CWE-\d+:).*$\n?")
 _MAX_SNIPPET = 300      # chars per Burp-highlighted evidence snippet
 _MAX_SNIPPETS = 4
+_MAX_CVE_SELECTION = 64  # longer selections cannot be a CVE ID; skip conversion entirely
 
-class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, ActionListener):
-    
+
+class _HttpStatusError(Exception):
+    def __init__(self, code, body):
+        Exception.__init__(self, "HTTP Error %d" % code)
+        self.code = code
+        self.body = body
+
+
+class _DaemonThreadFactory(ThreadFactory):
+    """Worker threads must not keep Burp's JVM alive."""
+    def newThread(self, runnable):
+        t = Thread(runnable, "Powertrain-worker")
+        t.setDaemon(True)
+        return t
+
+
+class BurpExtender(IBurpExtender, ITab, IContextMenuFactory, IExtensionStateListener, ActionListener):
+
     def registerExtenderCallbacks(self, callbacks):
         """Initialize the extension with persistent settings"""
         self._callbacks = callbacks
         self._helpers = callbacks.getHelpers()
-        
+        self._unloaded = False
+        # One worker: API requests are queued and run one at a time
+        self._executor = Executors.newSingleThreadExecutor(_DaemonThreadFactory())
+
         # Set extension name
         callbacks.setExtensionName("Oxytis Powertrain")
-        
+
         # Load saved settings
         self._load_settings()
-        
+
         # Initialize UI
         self._init_ui()
-        
-        # Register as HTTP listener and context menu factory
-        callbacks.registerHttpListener(self)
+
+        # Register context menu factory and unload hook
         callbacks.registerContextMenuFactory(self)
+        callbacks.registerExtensionStateListener(self)
         
         # Add custom tab
         callbacks.addSuiteTab(self)
         
         print("[+] Oxytis Powertrain loaded successfully")
         print("[+] Configure API settings in the Powertrain tab")
-    
+
+    # ------------------------------------------------------------------
+    # Lifecycle, threading and networking helpers
+    # ------------------------------------------------------------------
+    def extensionUnloaded(self):
+        """Stop queued/in-flight work so nothing touches the UI after unload."""
+        self._unloaded = True
+        try:
+            self._executor.shutdownNow()
+        except Exception:
+            pass
+        print("[+] Oxytis Powertrain unloaded")
+
+    def _submit(self, fn):
+        """Queue work on the single worker thread (requests are serialized)."""
+        if self._unloaded:
+            return
+        try:
+            self._executor.execute(fn)
+        except RejectedExecutionException:
+            pass
+
+    def _ui(self, fn):
+        """Run fn on the Event Dispatch Thread, unless the extension was unloaded."""
+        if self._unloaded:
+            return
+        def run():
+            if not self._unloaded:
+                fn()
+        SwingUtilities.invokeLater(run)
+
+    def _append(self, text):
+        """Thread-safe append to the results pane (invokeLater preserves order)."""
+        self._ui(lambda: self._results_area.append(text))
+
+    def _dialog(self, msg, title, kind):
+        """Thread-safe message dialog."""
+        self._ui(lambda: JOptionPane.showMessageDialog(self._main_panel, msg, title, kind))
+
+    def _log_error(self):
+        """Write the current exception to Burp's extension error log."""
+        try:
+            self._callbacks.printError(traceback.format_exc())
+        except Exception:
+            pass
+
+    def _http(self, url, body=None):
+        """GET (body None) or POST JSON through Burp's networking stack, so upstream
+        proxy and TLS settings apply. Returns (status_code, unicode_body)."""
+        u = URL(url)
+        https = u.getProtocol().lower() == "https"
+        port = u.getPort()
+        if port == -1:
+            port = 443 if https else 80
+            host_hdr = u.getHost()
+        else:
+            host_hdr = "%s:%d" % (u.getHost(), port)
+        method = "GET" if body is None else "POST"
+        headers = ["%s %s HTTP/1.1" % (method, u.getFile() or "/"),
+                   "Host: " + host_hdr,
+                   "Accept: application/json",
+                   "User-Agent: Oxytis-Powertrain-Burp",
+                   "Connection: close"]
+        if body is None:
+            body_bytes = jarray.zeros(0, "b")
+        else:
+            headers.append("Content-Type: application/json")
+            body_bytes = String(body).getBytes("UTF-8")
+        req = self._helpers.buildHttpMessage(headers, body_bytes)
+        resp = self._callbacks.makeHttpRequest(u.getHost(), port, https, req)
+        if resp is None or len(resp) == 0:
+            raise IOError("no response from " + u.getHost())
+        info = self._helpers.analyzeResponse(resp)
+        payload = Arrays.copyOfRange(resp, info.getBodyOffset(), len(resp))
+        text = unicode(String(payload, "UTF-8"))
+        code = info.getStatusCode()
+        if code >= 400:
+            raise _HttpStatusError(code, text)
+        return code, text
+
+    def _http_error_message(self, e):
+        """Human-readable message for a non-2xx API response."""
+        msg = "HTTP Error " + str(e.code)
+        try:
+            err = json.loads(e.body).get("error")
+            if err:
+                msg += ": " + self._clean_text(err)
+        except Exception:
+            pass
+        if e.code == 401:
+            msg += "\n\nThis is usually caused by:\n"
+            msg += "- Invalid API token\n"
+            msg += "- Token copied with extra spaces\n"
+            msg += "- Expired or revoked token\n"
+            msg += "\nPlease verify your API token is correct."
+        return msg
+
     def _load_settings(self):
         """Load saved settings from Burp's extension settings"""
         try:
@@ -181,8 +300,8 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
         url_panel = JPanel(FlowLayout(FlowLayout.LEFT))
         url_panel.add(JLabel("API URL:"))
         self._api_url_field = JTextField(self._saved_api_url, 30)
-        # Add change listener to auto-save
-        self._api_url_field.getDocument().addDocumentListener(SettingsChangeListener(self))
+        # Persist when the field loses focus (not per keystroke)
+        self._api_url_field.addFocusListener(SettingsFocusListener(self))
         url_panel.add(self._api_url_field)
         config_panel.add(url_panel)
         
@@ -190,14 +309,14 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
         token_panel = JPanel(FlowLayout(FlowLayout.LEFT))
         token_panel.add(JLabel("API Token:"))
         self._api_token_field = JTextField(self._saved_api_token, 30)
-        # Add change listener to auto-save
-        self._api_token_field.getDocument().addDocumentListener(SettingsChangeListener(self))
+        # Persist when the field loses focus (not per keystroke)
+        self._api_token_field.addFocusListener(SettingsFocusListener(self))
         token_panel.add(self._api_token_field)
         config_panel.add(token_panel)
         
         # Settings info
         info_panel = JPanel(FlowLayout(FlowLayout.LEFT))
-        info_label = JLabel("Settings are automatically saved and will persist across Burp restarts")
+        info_label = JLabel("Settings are saved when you leave a field and persist across Burp restarts")
         info_label.setFont(Font("Arial", Font.ITALIC, 10))
         info_panel.add(info_label)
         config_panel.add(info_panel)
@@ -308,44 +427,39 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
             self._privacy_combo.setSelectedItem("Redacted")
             self._preview_check.setSelected(True)
             
-            self._results_area.append("[+] Settings cleared successfully\n")
+            self._append("[+] Settings cleared successfully\n")
             JOptionPane.showMessageDialog(self._main_panel, 
                 "Settings cleared successfully!", 
                 "Settings Cleared", 
                 JOptionPane.INFORMATION_MESSAGE)
         except Exception as e:
-            self._results_area.append("[-] Error clearing settings: " + str(e) + "\n")
+            self._append("[-] Error clearing settings: " + str(e) + "\n")
     
     def _test_api_connection(self):
-        """Test the API connection"""
+        """Test the API connection (inputs read on the EDT, request queued on the worker)"""
+        api_url = self._api_url_field.getText().replace("/analyze", "/health")
+
         def test_connection():
+            if self._unloaded:
+                return
             try:
-                api_url = self._api_url_field.getText().replace("/analyze", "/health")
-                
-                request = urllib2.Request(api_url)
-                response = urllib2.urlopen(request, timeout=10)
-                result = response.read()
-                
-                self._results_area.append("[+] API Connection Test:\n")
-                self._results_area.append(result + "\n\n")
-                
-                JOptionPane.showMessageDialog(self._main_panel, 
-                    "API connection successful!", 
-                    "Connection Test", 
-                    JOptionPane.INFORMATION_MESSAGE)
-                    
+                status, result = self._http(api_url)
+                if self._unloaded:
+                    return
+                self._append("[+] API Connection Test:\n")
+                self._append(self._clean_text(result) + "\n\n")
+                self._dialog("API connection successful!", "Connection Test",
+                             JOptionPane.INFORMATION_MESSAGE)
             except Exception as e:
-                error_msg = "API connection failed: " + str(e)
-                self._results_area.append("[-] " + error_msg + "\n\n")
-                JOptionPane.showMessageDialog(self._main_panel, 
-                    error_msg, 
-                    "Connection Error", 
-                    JOptionPane.ERROR_MESSAGE)
-        
-        # Run in background thread
-        thread = threading.Thread(target=test_connection)
-        thread.daemon = True
-        thread.start()
+                self._log_error()
+                if isinstance(e, _HttpStatusError):
+                    error_msg = "API connection failed: " + self._http_error_message(e)
+                else:
+                    error_msg = "API connection failed: " + str(e)
+                self._append("[-] " + error_msg + "\n\n")
+                self._dialog(error_msg, "Connection Error", JOptionPane.ERROR_MESSAGE)
+
+        self._submit(test_connection)
     def _severity_from_score(self, score):
         try:
             score = float(score)
@@ -363,82 +477,60 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
         else:
             return "Critical"
     def _analyze_cve(self):
-        """Analyze a CVE using the Powertrain API"""
+        """Analyze a CVE using the Powertrain API. Called on the EDT (button or context
+        menu): inputs are read and validated here, the request runs on the worker."""
+        api_url = self._api_url_field.getText()
+        api_token = self._api_token_field.getText()
+        cve_id = self._cve_input_field.getText().strip()
+
+        # Debug output
+        print("[DEBUG] API URL: " + api_url)
+        print("[DEBUG] API Token length: " + str(len(api_token)))
+        print("[DEBUG] CVE ID: " + cve_id)
+
+        if not api_token:
+            JOptionPane.showMessageDialog(self._main_panel,
+                "Please enter an API token",
+                "Missing Token",
+                JOptionPane.WARNING_MESSAGE)
+            return
+
+        if not cve_id or cve_id == "CVE-":
+            JOptionPane.showMessageDialog(self._main_panel,
+                "Please enter a valid CVE ID",
+                "Missing CVE ID",
+                JOptionPane.WARNING_MESSAGE)
+            return
+
+        json_data = json.dumps({
+            "token": api_token,
+            "cve_id": cve_id,
+            "format": "json"
+        })
+
         def analyze():
+            if self._unloaded:
+                return
             try:
-                api_url = self._api_url_field.getText()
-                api_token = self._api_token_field.getText()
-                cve_id = self._cve_input_field.getText().strip()
-                format_type = "json" 
-                
-                # Debug output
-                print("[DEBUG] API URL: " + api_url)
-                print("[DEBUG] API Token length: " + str(len(api_token)))
-                print("[DEBUG] CVE ID: " + cve_id)
-                
-                if not api_token:
-                    JOptionPane.showMessageDialog(self._main_panel, 
-                        "Please enter an API token", 
-                        "Missing Token", 
-                        JOptionPane.WARNING_MESSAGE)
+                self._append("[*] Analyzing " + cve_id + "...\n")
+                status, result = self._http(api_url, json_data)
+                if self._unloaded:
                     return
-                
-                if not cve_id or cve_id == "CVE-":
-                    JOptionPane.showMessageDialog(self._main_panel, 
-                        "Please enter a valid CVE ID", 
-                        "Missing CVE ID", 
-                        JOptionPane.WARNING_MESSAGE)
-                    return
-                
-                # Prepare request
-                data = {
-                    "token": api_token,
-                    "cve_id": cve_id,
-                    "format": format_type
-                }
-                
-                json_data = json.dumps(data)
-                print("[DEBUG] Request data: " + json_data[:100] + "...")  # First 100 chars
-                
-                request = urllib2.Request(api_url)
-                request.add_header('Content-Type', 'application/json')
-                request.get_method = lambda: 'POST'
-                
-                self._results_area.append("[*] Analyzing " + cve_id + "...\n")
-                
-                response = urllib2.urlopen(request, json_data, timeout=30)
-                result = response.read()
-                
-                # Parse and display results
                 self._display_cve_results(cve_id, result)
-                
-            except urllib2.HTTPError as e:
-                error_msg = "HTTP Error " + str(e.code) + ": " + str(e.reason)
-                if e.code == 401:
-                    error_msg += "\n\nThis is usually caused by:\n"
-                    error_msg += "- Invalid API token\n"
-                    error_msg += "- Token copied with extra spaces\n"
-                    error_msg += "- Expired or revoked token\n"
-                    error_msg += "\nPlease verify your API token is correct."
-                
-                self._results_area.append("[-] " + error_msg + "\n\n")
-                JOptionPane.showMessageDialog(self._main_panel, 
-                    error_msg, 
-                    "API Error", 
-                    JOptionPane.ERROR_MESSAGE)
-                    
+
+            except _HttpStatusError as e:
+                self._log_error()
+                error_msg = self._http_error_message(e)
+                self._append("[-] " + error_msg + "\n\n")
+                self._dialog(error_msg, "API Error", JOptionPane.ERROR_MESSAGE)
+
             except Exception as e:
+                self._log_error()
                 error_msg = "CVE analysis failed: " + str(e)
-                self._results_area.append("[-] " + error_msg + "\n\n")
-                JOptionPane.showMessageDialog(self._main_panel, 
-                    error_msg, 
-                    "Analysis Error", 
-                    JOptionPane.ERROR_MESSAGE)
-        
-        # Run in background thread
-        thread = threading.Thread(target=analyze)
-        thread.daemon = True
-        thread.start()
+                self._append("[-] " + error_msg + "\n\n")
+                self._dialog(error_msg, "Analysis Error", JOptionPane.ERROR_MESSAGE)
+
+        self._submit(analyze)
         
     def _clean_text(self, text):
         """Clean text to handle Unicode characters safely"""
@@ -488,39 +580,39 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
                 notes = self._clean_text(cve_data.get("notes", ""))
                 
                 # Header with emphasis
-                self._results_area.append("\n" + "=" * 80 + "\n")
-                self._results_area.append("    POWERTRAIN CVE ANALYSIS: " + cve_id + "\n")
-                self._results_area.append("=" * 80 + "\n\n")
+                self._append("\n" + "=" * 80 + "\n")
+                self._append("    POWERTRAIN CVE ANALYSIS: " + cve_id + "\n")
+                self._append("=" * 80 + "\n\n")
                 
                 # Key Information Section
-                self._results_area.append(">>> KEY INFORMATION <<<\n")
-                self._results_area.append("-" * 25 + "\n")
-                self._results_area.append("  Title: " + title + "\n\n")
+                self._append(">>> KEY INFORMATION <<<\n")
+                self._append("-" * 25 + "\n")
+                self._append("  Title: " + title + "\n\n")
                 
                 # Risk Scoring Section
-                self._results_area.append(">>> RISK ASSESSMENT <<<\n") 
-                self._results_area.append("-" * 25 + "\n")
+                self._append(">>> RISK ASSESSMENT <<<\n") 
+                self._append("-" * 25 + "\n")
                 cvss_score = cve_data.get("cvss_score", "N/A")
                 severity = self._severity_from_score(cvss_score)
-                self._results_area.append("  CVSS Score:        " + str(cvss_score) + " (" + severity + ")\n")
-                self._results_area.append("  CVSS Vector:       " + cvss_vector + "\n")
-                self._results_area.append("  Oxytis Risk Score: " + str(cve_data.get("oxytis_risk_score", "N/A")) + "\n")
-                self._results_area.append("  Residual Risk:     " + str(cve_data.get("residual_risk_score", "N/A")) + "\n")
+                self._append("  CVSS Score:        " + str(cvss_score) + " (" + severity + ")\n")
+                self._append("  CVSS Vector:       " + cvss_vector + "\n")
+                self._append("  Oxytis Risk Score: " + str(cve_data.get("oxytis_risk_score", "N/A")) + "\n")
+                self._append("  Residual Risk:     " + str(cve_data.get("residual_risk_score", "N/A")) + "\n")
                 epss = cve_data.get("epss")
                 percentile = cve_data.get("percentile")
                 if epss is not None:
                     line = "  EPSS (30-day):     " + str(round(epss * 100, 2)) + "%"
                     if percentile is not None:
                         line += "  (percentile " + str(round(percentile * 100, 1)) + ")"
-                    self._results_area.append(line + "\n")
+                    self._append(line + "\n")
                 controls = cve_data.get("applied_controls")
                 if controls:
-                    self._results_area.append("  Controls Credited: " + ", ".join(controls) + "\n")
-                self._results_area.append("  OWASP Category:    " + label + "\n\n")
+                    self._append("  Controls Credited: " + ", ".join(controls) + "\n")
+                self._append("  OWASP Category:    " + label + "\n\n")
                 
                 # Technical Analysis Section
-                self._results_area.append(">>> TECHNICAL ANALYSIS <<<\n")
-                self._results_area.append("-" * 28 + "\n")
+                self._append(">>> TECHNICAL ANALYSIS <<<\n")
+                self._append("-" * 28 + "\n")
                 
                 # Simple approach: Try to format HEXAD if found, otherwise display everything as-is
                 if "HEXAD" in description:
@@ -537,7 +629,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
                                 pre_hexad = pre_hexad.replace("Object", "**Object**")
                                 pre_hexad = pre_hexad.replace("Opportunity", "**Opportunity**")
                                 wrapped_pre = self._wrap_text(pre_hexad, 76)
-                                self._results_area.append(self._indent_text(wrapped_pre, 2) + "\n\n")
+                                self._append(self._indent_text(wrapped_pre, 2) + "\n\n")
                             
                             # Try to format HEXAD section
                             self._format_hexad_section(hexad_and_after)
@@ -552,41 +644,42 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
                     self._display_description_as_is(description)
                 
                 # Recommendations Section
-                self._results_area.append(">>> REMEDIATION RECOMMENDATIONS <<<\n")
-                self._results_area.append("-" * 36 + "\n")
+                self._append(">>> REMEDIATION RECOMMENDATIONS <<<\n")
+                self._append("-" * 36 + "\n")
                 wrapped_rec = self._wrap_text(recommendation, 76)
-                self._results_area.append(self._indent_text(wrapped_rec, 2) + "\n\n")
+                self._append(self._indent_text(wrapped_rec, 2) + "\n\n")
                 
                 # Residual Risk Explanation Section
                 explanation = self._clean_text(cve_data.get("residual_risk_explanation", ""))
                 if explanation and explanation != "N/A":
-                    self._results_area.append(">>> RESIDUAL RISK EXPLANATION <<<\n")
-                    self._results_area.append("-" * 33 + "\n")
+                    self._append(">>> RESIDUAL RISK EXPLANATION <<<\n")
+                    self._append("-" * 33 + "\n")
                     for para in explanation.split("\n\n"):
                         para = para.strip()
                         if para:
                             wrapped = self._wrap_text(para, 76)
-                            self._results_area.append(self._indent_text(wrapped, 2) + "\n\n")
+                            self._append(self._indent_text(wrapped, 2) + "\n\n")
                 
 
                 
                 # Additional Notes Section
                 if notes and notes != "":
-                    self._results_area.append(">>> ADDITIONAL NOTES <<<\n")
-                    self._results_area.append("-" * 22 + "\n")
+                    self._append(">>> ADDITIONAL NOTES <<<\n")
+                    self._append("-" * 22 + "\n")
                     wrapped_notes = self._wrap_text(notes, 76)
-                    self._results_area.append(self._indent_text(wrapped_notes, 2) + "\n\n")
+                    self._append(self._indent_text(wrapped_notes, 2) + "\n\n")
                 
                 # Footer
-                self._results_area.append("Analysis completed at: " + Date().toString() + "\n")
-                self._results_area.append("=" * 80 + "\n\n")
+                self._append("Analysis completed at: " + Date().toString() + "\n")
+                self._append("=" * 80 + "\n\n")
                 
             else:
-                self._results_area.append("[-] Analysis failed: " + 
+                self._append("[-] Analysis failed: " + 
                     data.get("error", "Unknown error") + "\n\n")
                 
         except Exception as e:
-            self._results_area.append("[-] Error parsing results: " + str(e) + "\n\n")
+            self._log_error()
+            self._append("[-] Error parsing results: " + str(e) + "\n\n")
 
     def _display_description_as_is(self, description):
         """Display description content as-is with basic SOO highlighting"""
@@ -596,13 +689,13 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
         highlighted = highlighted.replace("Opportunity", "**Opportunity**")
         
         wrapped_desc = self._wrap_text(highlighted, 76)
-        self._results_area.append(self._indent_text(wrapped_desc, 2) + "\n\n")
+        self._append(self._indent_text(wrapped_desc, 2) + "\n\n")
 
     def _format_hexad_section(self, hexad_content):
         """Try to format HEXAD section, fall back gracefully if it fails"""
         try:
-            self._results_area.append("  >>> HEXAD SECURITY PRIMITIVES <<<\n")
-            self._results_area.append("  " + "-" * 34 + "\n")
+            self._append("  >>> HEXAD SECURITY PRIMITIVES <<<\n")
+            self._append("  " + "-" * 34 + "\n")
             
             # Find where HEXAD content ends
             end_markers = ["The CVSS", "The vulnerable", "The Oxytis",
@@ -640,15 +733,15 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
                         element_desc = element_desc.lstrip("-*\u2022 ").rstrip(" -*\u2022")
                         
                         if ":" in element_desc and len(element_desc) > len(element) + 10:
-                            self._results_area.append("    * " + element_desc + "\n")
+                            self._append("    * " + element_desc + "\n")
                             found_any_elements = True
             
             # If no elements found, just display the content as-is
             if not found_any_elements:
                 wrapped_hexad = self._wrap_text(pure_hexad, 76)
-                self._results_area.append(self._indent_text(wrapped_hexad, 4) + "\n")
+                self._append(self._indent_text(wrapped_hexad, 4) + "\n")
             
-            self._results_area.append("\n")
+            self._append("\n")
             
             # Display post-HEXAD content, but drop a redundant CVSS-vector restatement
             if post_hexad:
@@ -656,12 +749,12 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
                 if not (low.startswith("the cvss") or low.startswith("the vulnerable")
                         or low.startswith("the oxytis")):
                     wrapped_post = self._wrap_text(post_hexad, 76)
-                    self._results_area.append(self._indent_text(wrapped_post, 2) + "\n\n")
+                    self._append(self._indent_text(wrapped_post, 2) + "\n\n")
                 
         except:
             # If HEXAD formatting fails completely, just display as normal text
             wrapped_content = self._wrap_text(hexad_content, 76)
-            self._results_area.append(self._indent_text(wrapped_content, 2) + "\n\n")
+            self._append(self._indent_text(wrapped_content, 2) + "\n\n")
             
     def _indent_text(self, text, spaces):
         """Add indentation to text"""
@@ -922,45 +1015,43 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
         # tester sees exactly what leaves Burp before anything is sent.
         data = self._build_finding_payload(issue, api_token)
         if self._preview_check.isSelected() and not self._confirm_payload(data):
-            self._results_area.append("[*] Assessment cancelled by user\n")
+            self._append("[*] Assessment cancelled by user\n")
             return
         name = data["name"]; cwe = data["cwe"]
+        expo = data["exposure"]; ctrl = data["controls"]
         json_data = json.dumps(data)
 
         def analyze():
+            if self._unloaded:
+                return
             try:
-                request = urllib2.Request(finding_url)
-                request.add_header("Content-Type", "application/json")
-                request.get_method = lambda: "POST"
+                self._append("[*] Assessing finding: " + name +
+                             (" (" + cwe + ")" if cwe else "") +
+                             " [evidence: " + data["evidence_mode"] + "] ...\n")
+                status, result = self._http(finding_url, json_data)
+                if self._unloaded:
+                    return
+                self._display_finding_results(name, result, expo, ctrl)
 
-                self._results_area.append("[*] Assessing finding: " + name +
-                                          (" (" + cwe + ")" if cwe else "") +
-                                          " [evidence: " + data["evidence_mode"] + "] ...\n")
-                response = urllib2.urlopen(request, json_data, timeout=60)
-                result = response.read()
-                self._display_finding_results(name, result)
-
-            except urllib2.HTTPError as e:
-                error_msg = "HTTP Error " + str(e.code) + ": " + str(e.reason)
-                self._results_area.append("[-] " + error_msg + "\n\n")
-                JOptionPane.showMessageDialog(self._main_panel, error_msg,
-                    "API Error", JOptionPane.ERROR_MESSAGE)
+            except _HttpStatusError as e:
+                self._log_error()
+                error_msg = self._http_error_message(e)
+                self._append("[-] " + error_msg + "\n\n")
+                self._dialog(error_msg, "API Error", JOptionPane.ERROR_MESSAGE)
             except Exception as e:
+                self._log_error()
                 error_msg = "Finding assessment failed: " + str(e)
-                self._results_area.append("[-] " + error_msg + "\n\n")
-                JOptionPane.showMessageDialog(self._main_panel, error_msg,
-                    "Analysis Error", JOptionPane.ERROR_MESSAGE)
+                self._append("[-] " + error_msg + "\n\n")
+                self._dialog(error_msg, "Analysis Error", JOptionPane.ERROR_MESSAGE)
 
-        thread = threading.Thread(target=analyze)
-        thread.daemon = True
-        thread.start()
+        self._submit(analyze)
 
-    def _display_finding_results(self, issue_name, json_result):
+    def _display_finding_results(self, issue_name, json_result, expo, ctrl):
         """Render an estimated finding assessment, reusing the CVE formatters."""
         try:
             data = json.loads(json_result)
             if data.get("status") != "success":
-                self._results_area.append("[-] Assessment failed: " +
+                self._append("[-] Assessment failed: " +
                     str(data.get("error", "Unknown error")) + "\n\n")
                 return
             fd = data.get("data", {})
@@ -974,42 +1065,40 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
             cvss_score = fd.get("cvss_score")
             severity = self._clean_text(fd.get("cvss_severity") or self._severity_from_score(cvss_score))
 
-            self._results_area.append("\n" + "=" * 80 + "\n")
-            self._results_area.append("    POWERTRAIN FINDING ASSESSMENT (ESTIMATED): " + issue_name + "\n")
-            self._results_area.append("=" * 80 + "\n\n")
+            self._append("\n" + "=" * 80 + "\n")
+            self._append("    POWERTRAIN FINDING ASSESSMENT (ESTIMATED): " + issue_name + "\n")
+            self._append("=" * 80 + "\n\n")
 
-            self._results_area.append(">>> KEY INFORMATION <<<\n")
-            self._results_area.append("-" * 25 + "\n")
-            self._results_area.append("  Title: " + title + "\n")
-            self._results_area.append("  NOTE:  No published CVE - CVSS is a Tally estimate from the finding evidence.\n\n")
+            self._append(">>> KEY INFORMATION <<<\n")
+            self._append("-" * 25 + "\n")
+            self._append("  Title: " + title + "\n")
+            self._append("  NOTE:  No published CVE - CVSS is a Tally estimate from the finding evidence.\n\n")
 
-            self._results_area.append(">>> RISK ASSESSMENT <<<\n")
-            self._results_area.append("-" * 25 + "\n")
+            self._append(">>> RISK ASSESSMENT <<<\n")
+            self._append("-" * 25 + "\n")
             if cvss_score is None:
-                self._results_area.append("  CVSS (est. v4.0):  N/A (could not derive a vector)\n")
+                self._append("  CVSS (est. v4.0):  N/A (could not derive a vector)\n")
             else:
-                self._results_area.append("  CVSS (est. v4.0):  " + str(cvss_score) + " (" + severity + ")\n")
-            self._results_area.append("  CVSS Vector:       " + cvss_vector + "\n")
+                self._append("  CVSS (est. v4.0):  " + str(cvss_score) + " (" + severity + ")\n")
+            self._append("  CVSS Vector:       " + cvss_vector + "\n")
             # Oxytis Risk is a contextual prioritization adjustment to the CVSS base
             # (exposure + control effectiveness), not a CVSS score. Show its inputs.
             risk = fd.get("oxytis_risk_score", "N/A")
-            expo = str(self._exposure_combo.getSelectedItem()).lower()
-            ctrl = str(self._controls_combo.getSelectedItem()).lower()
-            self._results_area.append("  Oxytis Risk (prioritization, not CVSS): " + str(risk) +
+            self._append("  Oxytis Risk (prioritization, not CVSS): " + str(risk) +
                 "  [CVSS base adjusted for " + ctrl + " controls, " + expo + " exposure]\n")
-            self._results_area.append("  OWASP Category:    " + label + "\n")
+            self._append("  OWASP Category:    " + label + "\n")
             # Subsequent-system audit trail (server enforces S*=N when no distinct system is named)
             subsequent = fd.get("subsequent_system")
-            self._results_area.append("  Subsequent System: " +
+            self._append("  Subsequent System: " +
                 (self._clean_text(subsequent) if subsequent else "none named") + "\n")
             if fd.get("subsequent_impact_zeroed"):
-                self._results_area.append("  NOTE: model judged " +
+                self._append("  NOTE: model judged " +
                     self._clean_text(fd.get("cvss_vector_model", "?")) +
                     " but S* zeroed (no subsequent system named)\n")
-            self._results_area.append("\n")
+            self._append("\n")
 
-            self._results_area.append(">>> TECHNICAL ANALYSIS <<<\n")
-            self._results_area.append("-" * 28 + "\n")
+            self._append(">>> TECHNICAL ANALYSIS <<<\n")
+            self._append("-" * 28 + "\n")
             if "HEXAD" in description:
                 try:
                     parts = description.split("HEXAD")
@@ -1018,7 +1107,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
                         pre = re.sub(r"\s*(?:in terms of\s+)?the\s*$", "", pre, flags=re.I).strip()
                         if pre:
                             pre = pre.replace("Subject", "**Subject**").replace("Object", "**Object**").replace("Opportunity", "**Opportunity**")
-                            self._results_area.append(self._indent_text(self._wrap_text(pre, 76), 2) + "\n\n")
+                            self._append(self._indent_text(self._wrap_text(pre, 76), 2) + "\n\n")
                         self._format_hexad_section("HEXAD" + parts[1])
                     else:
                         self._display_description_as_is(description)
@@ -1027,19 +1116,20 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
             else:
                 self._display_description_as_is(description)
 
-            self._results_area.append(">>> REMEDIATION RECOMMENDATIONS <<<\n")
-            self._results_area.append("-" * 36 + "\n")
-            self._results_area.append(self._indent_text(self._wrap_text(recommendation, 76), 2) + "\n\n")
+            self._append(">>> REMEDIATION RECOMMENDATIONS <<<\n")
+            self._append("-" * 36 + "\n")
+            self._append(self._indent_text(self._wrap_text(recommendation, 76), 2) + "\n\n")
 
             if notes and notes != "":
-                self._results_area.append(">>> ADDITIONAL NOTES <<<\n")
-                self._results_area.append("-" * 22 + "\n")
-                self._results_area.append(self._indent_text(self._wrap_text(notes, 76), 2) + "\n\n")
+                self._append(">>> ADDITIONAL NOTES <<<\n")
+                self._append("-" * 22 + "\n")
+                self._append(self._indent_text(self._wrap_text(notes, 76), 2) + "\n\n")
 
-            self._results_area.append("Assessment completed at: " + Date().toString() + "\n")
-            self._results_area.append("=" * 80 + "\n\n")
+            self._append("Assessment completed at: " + Date().toString() + "\n")
+            self._append("=" * 80 + "\n\n")
         except Exception as e:
-            self._results_area.append("[-] Error parsing finding results: " + str(e) + "\n\n")
+            self._log_error()
+            self._append("[-] Error parsing finding results: " + str(e) + "\n\n")
 
     def createMenuItems(self, invocation):
         """Create context menu items"""
@@ -1073,40 +1163,40 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
         return menu_items if menu_items else None
     
     def _get_selected_text(self, invocation):
-        """Extract selected text from request/response"""
+        """Return the user's text selection, converting only the selected bytes.
+        Runs on the EDT for every right-click, so it must stay cheap: selections longer
+        than a CVE ID are rejected from the bounds alone, before any conversion."""
         try:
             bounds = invocation.getSelectionBounds()
             if not bounds:
                 return None
-                
+            start, end = bounds[0], bounds[1]
+            if end <= start or (end - start) > _MAX_CVE_SELECTION:
+                return None
+
+            # Selection bounds only exist in message editor/viewer contexts
             context = invocation.getInvocationContext()
-            
-            # Handle different context types
-            if context in [invocation.CONTEXT_MESSAGE_EDITOR_REQUEST, 
-                          invocation.CONTEXT_MESSAGE_VIEWER_REQUEST]:
-                message = invocation.getSelectedMessages()[0].getRequest()
-            elif context in [invocation.CONTEXT_MESSAGE_EDITOR_RESPONSE,
-                            invocation.CONTEXT_MESSAGE_VIEWER_RESPONSE]:
-                message = invocation.getSelectedMessages()[0].getResponse()
+            if context in (invocation.CONTEXT_MESSAGE_EDITOR_REQUEST,
+                           invocation.CONTEXT_MESSAGE_VIEWER_REQUEST):
+                use_request = True
+            elif context in (invocation.CONTEXT_MESSAGE_EDITOR_RESPONSE,
+                             invocation.CONTEXT_MESSAGE_VIEWER_RESPONSE):
+                use_request = False
             else:
-                # For other contexts (proxy history, site map, etc.)
-                # Try to get from either request or response
-                selected_messages = invocation.getSelectedMessages()
-                if selected_messages and len(selected_messages) > 0:
-                    # Try response first, then request
-                    message = selected_messages[0].getResponse()
-                    if not message:
-                        message = selected_messages[0].getRequest()
-                else:
-                    return None
-            
-            if message:
-                selected_text = self._helpers.bytesToString(message)[bounds[0]:bounds[1]]
-                return selected_text.strip()
-                
-        except Exception as e:
-            print("[-] Error getting selected text: " + str(e))
-            
+                return None
+
+            msgs = invocation.getSelectedMessages()
+            if not msgs or len(msgs) == 0:
+                return None
+            message = msgs[0].getRequest() if use_request else msgs[0].getResponse()
+            if message is None or end > len(message):
+                return None
+
+            return self._helpers.bytesToString(Arrays.copyOfRange(message, start, end)).strip()
+
+        except Exception:
+            self._log_error()
+
         return None
         
     def _is_cve_format(self, text):
@@ -1126,12 +1216,6 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, Acti
     
     def getUiComponent(self):
         return self._main_panel
-    
-    # IHttpListener implementation (for automatic CVE detection)
-    def processHttpMessage(self, toolFlag, messageIsRequest, messageInfo):
-        """Process HTTP messages to detect CVE references"""
-        # This could be extended to automatically detect CVE IDs in responses
-        pass
 
 class CVEMenuActionListener(ActionListener):
     """Action listener for context menu CVE analysis"""
@@ -1153,16 +1237,10 @@ class FindingMenuActionListener(ActionListener):
     def actionPerformed(self, event):
         self.extender._analyze_finding(self.issue)
 
-# Document change listener for auto-saving settings
-class SettingsChangeListener(DocumentListener):
+# Persist text-field settings when the field loses focus
+class SettingsFocusListener(FocusAdapter):
     def __init__(self, extender):
         self.extender = extender
-    
-    def insertUpdate(self, e):
-        self.extender._save_settings()
-    
-    def removeUpdate(self, e):
-        self.extender._save_settings()
-    
-    def changedUpdate(self, e):
+
+    def focusLost(self, e):
         self.extender._save_settings()
