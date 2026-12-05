@@ -21,7 +21,8 @@ A professional Burp Suite extension that integrates **Oxytis Powertrain vulnerab
 - **🖱️ Context Menu Integration** - Right-click CVE IDs *or* Scanner issues anywhere in Burp to analyze
 - **🔒 Privacy by Default** - Finding evidence is sent as shape only (no hostname, bodies, cookies, or credential values), with a payload preview before anything leaves Burp
 - **📄 Professional Reports** - Clean, formatted output perfect for security assessments
-- **⚡ Background Processing** - Non-blocking API calls keep Burp responsive
+- **⚡ Background Processing** - API calls run on a queued worker thread, keeping Burp responsive
+- **🌐 Burp-Native Networking** - API traffic honors Burp's upstream proxy and TLS settings
 
 ## 📸 Screenshots
 
@@ -39,7 +40,7 @@ A professional Burp Suite extension that integrates **Oxytis Powertrain vulnerab
 ### Prerequisites
 - Burp Suite Professional or Community Edition
 - Python support enabled in Burp (Jython)
-- Active internet connection for API access
+- Network access to the Oxytis API (directly or through Burp's upstream proxy)
 
 ### Step-by-Step Installation
 
@@ -102,9 +103,8 @@ Redaction was validated against five real findings from a hardware assessment (c
 ### Method 1: Direct CVE Analysis
 1. Navigate to the **Powertrain** tab
 2. Enter a CVE ID (e.g., `CVE-2024-1234`)
-3. Select output format
-4. Click **Analyze CVE**
-5. View comprehensive analysis results
+3. Click **Analyze CVE**
+4. View comprehensive analysis results
 
 ### Method 2: Context Menu Analysis
 1. Select any CVE ID text in requests/responses
@@ -205,11 +205,22 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## 🔄 Changelog
 
+### v1.6 (2026-12-05)
+- BApp Store review fixes; no change to assessment output, scoring, or privacy modes
+- API calls now go through Burp's networking stack (`makeHttpRequest`), so Burp's upstream proxy and TLS settings apply. Request timeouts follow Burp's network settings
+- Swing threading brought into compliance: inputs read on the EDT, all UI updates dispatched via `invokeLater`
+- Requests are queued on a single worker thread and run in order
+- Unloading the extension stops queued and in-flight work; no dialogs appear after unload
+- Background errors are written to Burp's extension error log
+- API URL and token are saved when you leave the field instead of on every keystroke
+- Context menu converts only the selected bytes, keeping right-click fast on large messages
+- Removed unused HTTP listener and a debug line that printed the API token
+  
 ### v1.5 (2026-09-10)
 - Oxytis Risk relabelled in finding output as a contextual prioritization score (not a CVSS score), showing its inputs inline (exposure + control effectiveness).
 - Added DESIGN.md documenting the deliberate base/environmental scoring split: the CVSS base layer is deterministic and customer-independent; environmental factors (exposure, controls, PCI/HIPAA Security Requirements) are a per-implementation layer, never baked into the base.
 - No change to the CVSS base scoring engine or finding vectors.
-- 
+  
 ### v1.4 (2026-09-07)
 - **Finding evidence is now redacted by default.** The raw first request/response (2000 bytes each) and unredacted issue detail previously sent to `/api/finding/analyze` are replaced by a structured, shape-only view of the traffic — no hostname, bodies, cookie, or credential values leave Burp unless explicitly enabled
 - New **Evidence sent** setting: Redacted (default) / Metadata-only / Raw
